@@ -177,6 +177,7 @@ const watchHit = text => { if(!watch.length || !text) return null; const t = tex
 for(const it of D.items){ it._w = watchHit(it.title + " " + it.sum); it._txt = (it.title+" "+it.sum+" "+it.src+" "+it.cves.join(" ")).toLowerCase(); }
 for(const k of D.kev){ k._w = watchHit(k.vendor+" "+k.product+" "+k.name); k._txt = [k.cve,k.vendor,k.product,k.name,k.desc].join(" ").toLowerCase(); }
 for(const c of D.cves){ c._w = watchHit([c.vendor,c.product,c.desc].join(" ")); c._txt = [c.cve,c.vendor,c.product,c.desc,(c.cwes||[]).join(" ")].join(" ").toLowerCase(); }
+const ALL_CVES = D.cves; D.cves = ALL_CVES.filter(c => !c.mo);  // "mo" = only carried for the This month tab
 
 // ---------- exploit signals, exposure, triage, risk score
 const adp = D.adp || {}, poc = D.poc || {}, msf = D.msf || {};
@@ -291,16 +292,23 @@ const F = {
 };
 state.q = ""; state.limit = {};
 const persist = () => { const {q, limit, ...rest} = state; store.set("state", rest); };
+// ---------- this month (viewer's local calendar month)
+const MNOW = new Date(NOW), MSTART = new Date(MNOW.getFullYear(), MNOW.getMonth(), 1).getTime();
+const MKEY = MNOW.getFullYear() + "-" + String(MNOW.getMonth()+1).padStart(2,"0");
+const MNAME = MNOW.toLocaleString(undefined, {month:"long", year:"numeric"});
+const monthCves = () => ALL_CVES.filter(c => ts(c.pub) >= MSTART && exposureOf(c.cve).length);
+const monthKevOld = () => D.kev.filter(k => (k.added||"").slice(0,7) === MKEY && exposureOf(k.cve).length && !(cveMap.get(k.cve) && ts(cveMap.get(k.cve).pub) >= MSTART));
 const counts = {};
 function computeCounts(){
   counts.adv = F.items().filter(i => i.cat === "advisory" && isNew(i)).length;
   counts.news = F.items().filter(i => i.cat !== "advisory" && isNew(i)).length;
   counts.vuln = F.kev().filter(k => NOW - ts(k.added+"T00:00:00Z") < 7*DAY).length;
   counts.patch = candidates().filter(c => !isClosed(c) && risk(c).s >= 70).length;
+  counts.month = monthCves().filter(c => !isClosed(c.cve)).length;
   counts.expo = D.kev.filter(k => !isClosed(k.cve) && exposureOf(k.cve).length && NOW - ts(k.added+"T00:00:00Z") < 30*DAY).length;
 }
 computeCounts();
-const TABS = [["brief","Briefing"],["patch","Patch first",counts.patch,"Open CVEs scoring 70+"],["expo","My vendors",counts.expo,"Open KEV entries on your vendors added in the last 30 days"],["teams","Teams"],["vuln","Vulnerabilities",counts.vuln,"KEV added in the last 7 days"],["adv","Advisories",counts.adv,"new since last update"],["news","News & Research",counts.news,"new since last update"],["src","Sources"]];
+const TABS = [["brief","Briefing"],["patch","Patch first",counts.patch,"Open CVEs scoring 70+"],["expo","My vendors",counts.expo,"Open KEV entries on your vendors added in the last 30 days"],["teams","Teams"],["month","This month",counts.month,"Open CVEs published this month for your vendors"],["vuln","Vulnerabilities",counts.vuln,"KEV added in the last 7 days"],["adv","Advisories",counts.adv,"new since last update"],["news","News & Research",counts.news,"new since last update"],["src","Sources"]];
 function drawTabsCounts(){
   computeCounts();
   for(const t of TABS){ if(t[0] in counts) t[2] = counts[t[0]]; } drawTabs();
@@ -566,6 +574,58 @@ function viewTeams(){
   </div>`;
 }
 
+function viewMonth(){
+  if(!ASSETS.length) return `<div class="card"><h2>This month</h2><div class="body"><p>No vendors defined yet — add them to <code>sources.json → assets</code>.</p></div></div>`;
+  const all = monthCves();
+  const sevOf = c => c.score == null ? "none" : c.score >= 9 ? "crit" : c.score >= 7 ? "high" : c.score >= 4 ? "med" : "low";
+  const exploited = c => kevMap.has(c.cve) || (adp[c.cve] && adp[c.cve][0] === "active");
+  const tally = list => ({n:list.length, crit:list.filter(c => sevOf(c)==="crit").length, high:list.filter(c => sevOf(c)==="high").length,
+    exp:list.filter(exploited).length, open:list.filter(c => !isClosed(c.cve)).length});
+  const T = tally(all);
+  // per vendor
+  const perV = ASSETS.map(a => { const l = all.filter(c => exposureOf(c.cve).includes(a)); return Object.assign({a}, tally(l)); }).filter(x => x.n).sort((x,y) => y.n - x.n);
+  const maxN = Math.max(1, ...perV.map(x => x.n));
+  // filters
+  const minS = {all:-1, med:4, high:7, crit:9}[state.msev || "all"];
+  const team = state.mteam && TEAMS.includes(state.mteam) ? state.mteam : null;
+  const ven = perV.find(x => x.a.i === state.mven) ? state.mven : -1;
+  let rows = all.filter(c => (minS < 0 || (c.score||0) >= minS)
+    && (!team || cveTeams(c.cve).includes(team))
+    && (ven < 0 || exposureOf(c.cve).some(a => a.i === ven))
+    && (!state.mexp || exploited(c))
+    && (state.pshowClosed || !isClosed(c.cve))
+    && (!state.q || state.q.split(/\s+/).every(w => c._txt.includes(w))));
+  const ms = state.msort || "score";
+  rows.sort(ms === "date" ? (a,b) => ts(b.pub) - ts(a.pub) : ms === "cvss" ? (a,b) => (b.score||0) - (a.score||0) : (a,b) => risk(b.cve).s - risk(a.cve).s);
+  const kevOld = monthKevOld().filter(k => (!team || cveTeams(k.cve).includes(team)) && (ven < 0 || exposureOf(k.cve).some(a => a.i === ven)) && (state.pshowClosed || !isClosed(k.cve)));
+  const stat = (n, l, col) => `<div class="card asset" style="cursor:default"><div class="nm" style="font-size:26px;${col?`color:${col}`:""}">${n}</div><div class="small muted">${l}</div></div>`;
+  return `<div class="grid">
+    <div class="assets" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))">
+      ${stat(T.n, "CVEs published in " + esc(MNAME) + " for your vendors")}
+      ${stat(T.exp, "Exploited in the wild (KEV / CISA)", T.exp ? "var(--crit)" : "")}
+      ${stat(T.crit, "Critical (CVSS 9+)", T.crit ? "var(--crit)" : "")}
+      ${stat(T.high, "High (CVSS 7–8.9)")}
+      ${stat(T.open, "Still open (not marked patched / N/A)")}
+    </div>
+    <div class="card"><h2>${esc(MNAME)} — by vendor <span class="small muted" style="text-transform:none;letter-spacing:0">click a vendor to filter</span></h2><div class="body" style="padding-top:10px">
+      ${perV.length ? perV.map(x => `<div class="click" data-mven="${x.a.i}" style="display:grid;grid-template-columns:minmax(140px,220px) 1fr auto;gap:10px;align-items:center;padding:4px 6px;border-radius:6px;cursor:pointer;${x.a.i===ven?"background:var(--accent-soft)":""}">
+        <span class="small"><b>${esc(x.a.name)}</b> ${teamPills(teamsOfAsset(x.a))}</span>
+        <span style="background:var(--line,#333);border-radius:4px;height:8px;position:relative;overflow:hidden"><span style="position:absolute;inset:0 auto 0 0;width:${(x.n/maxN*100).toFixed(1)}%;background:var(--accent)"></span><span style="position:absolute;inset:0 auto 0 0;width:${(x.crit/maxN*100).toFixed(1)}%;background:var(--crit)"></span></span>
+        <span class="small nowrap"><b>${x.n}</b>${x.crit?` · <span style="color:var(--crit)">${x.crit} critical</span>`:""}${x.exp?` · <span style="color:var(--crit)">${x.exp} exploited</span>`:""}</span></div>`).join("") : '<div class="empty">No CVEs published for your vendors this month yet.</div>'}
+    </div></div>
+    <div class="card"><h2>${ven >= 0 ? esc(ASSETS[ven].name) + " — " : ""}${esc(MNAME)} CVEs <span class="small muted" style="text-transform:none;letter-spacing:0">${rows.length} shown</span> ${ven >= 0 ? '<a href="#" data-mven="-1">Show all vendors</a>' : ""}</h2><div class="body" style="padding-top:12px">
+      <div class="toolbar">
+        <span class="small muted">Severity</span><div class="seg">${[["all","All"],["med","Medium+"],["high","High+"],["crit","Critical"]].map(([v,l]) => `<button data-msev="${v}" class="${(state.msev||"all")===v?"on":""}">${l}</button>`).join("")}</div>
+        ${TEAMS.length > 1 ? `<span class="small muted">Team</span><div class="seg"><button data-mteam="" class="${team?"":"on"}">All</button>${TEAMS.map(t => `<button data-mteam="${esc(t)}" class="${team===t?"on":""}">${esc(t)}</button>`).join("")}</div>` : ""}
+        <span class="small muted">Sort</span><div class="seg">${[["score","Score"],["date","Newest"],["cvss","CVSS"]].map(([v,l]) => `<button data-msort="${v}" class="${ms===v?"on":""}">${l}</button>`).join("")}</div>
+        <label class="small"><input type="checkbox" data-flag="mexp" ${state.mexp?"checked":""}> Exploited only</label>
+        <label class="small"><input type="checkbox" data-flag="pshowClosed" ${state.pshowClosed?"checked":""}> Include patched / N/A / accepted</label></div>
+      ${patchTable(rows.map(c => c.cve), "m-list", 50)}</div></div>
+    ${kevOld.length ? `<div class="card"><h2>Older CVEs added to CISA KEV in ${esc(MNAME)} <span class="small muted" style="text-transform:none;letter-spacing:0">published before this month, but newly confirmed exploited</span></h2><div class="body" style="padding-top:12px">${patchTable(kevOld.map(k => k.cve).sort((a,b) => risk(b).s - risk(a).s), "m-kev", 25)}</div></div>` : ""}
+    <div class="hint">Every CVE published on NVD since 1 ${esc(MNOW.toLocaleString(undefined,{month:"long"}))} that matches one of your vendors in <code>sources.json</code>, at any severity (unscored CVEs show under “All”). Resets automatically on the 1st. Click a row to see details or mark it patched.</div>
+  </div>`;
+}
+
 function viewSources(){
   const rows = D.sources;
   const runs = [D.lastRun, D.prevRun].filter(Boolean);
@@ -640,6 +700,7 @@ document.addEventListener("click", e => {
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "cyberwatch-backup-" + new Date().toISOString().slice(0,10) + ".json"; a.click(); return; }
   const oth = t.closest("a[data-oid]"); if(oth){ readSet.add(oth.dataset.oid); saveRead(); return; }
   const link = t.closest(".feed .it a.t"); if(link){ const it = link.closest(".it"); if(it && it.dataset.id){ const item = D.items.find(x => x.id === it.dataset.id); [item, ...(item ? groupOthers(item) : [])].forEach(x => x && readSet.add(x.id)); saveRead(); it.classList.add("read"); } return; }
+  const mv = t.closest("[data-mven]"); if(mv){ e.preventDefault(); const i = +mv.dataset.mven; state.mven = state.mven === i ? -1 : i; state.limit = {}; persist(); render(); return; }
   const more = t.closest("[data-more]"); if(more){ state.limit[more.dataset.more] = +more.dataset.n; render(); return; }
   const b = t.closest("button"); if(!b) { const a = t.closest("[data-allsrc]"); if(a){ e.preventDefault(); const allOn = !Object.values(state.srcOff).some(Boolean); document.querySelectorAll("[data-src]").forEach(x => state.srcOff[x.dataset.src] = allOn); persist(); render(); } return; }
   if(b.dataset.win){ state.win = +b.dataset.win; }
@@ -647,6 +708,9 @@ document.addEventListener("click", e => {
   else if(b.dataset.vsort){ state.vsort = b.dataset.vsort; }
   else if(b.dataset.minsev){ state.minSev = b.dataset.minsev; }
   else if(b.dataset.pmin){ state.pmin = b.dataset.pmin; }
+  else if(b.dataset.msev){ state.msev = b.dataset.msev; }
+  else if(b.dataset.msort){ state.msort = b.dataset.msort; }
+  else if(b.dataset.mteam !== undefined){ state.mteam = b.dataset.mteam || null; }
   else return;
   state.limit = {}; persist(); render();
 });
@@ -672,7 +736,7 @@ document.addEventListener("change", e => {
 });
 
 function render(){
-  const v = {brief: viewBrief, patch: viewPatch, expo: viewExpo, teams: viewTeams, vuln: viewVuln, adv: () => viewFeed("advisory"), news: () => viewFeed("news"), src: viewSources}[state.tab] || viewBrief;
+  const v = {brief: viewBrief, patch: viewPatch, expo: viewExpo, teams: viewTeams, month: viewMonth, vuln: viewVuln, adv: () => viewFeed("advisory"), news: () => viewFeed("news"), src: viewSources}[state.tab] || viewBrief;
   $("#main").innerHTML = v();
 }
 function applyHash(){

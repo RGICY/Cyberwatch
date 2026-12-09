@@ -356,9 +356,20 @@ def _nvd_fmt(d):
     return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000")
 
 
+def month_from(now):
+    """Start of the 'This month' window: 1st of the current UTC month, minus a day so viewers
+    ahead of UTC (e.g. Taipei) still get their whole local month."""
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=1)
+
+
 def fetch_nvd(con, now, backfill_days):
     last = parse_date(meta_get(con, "nvd_last_end"))
     start = (last - dt.timedelta(hours=2)) if last else now - dt.timedelta(days=backfill_days)
+    # Make sure the whole current month is covered (for the "This month" tab)
+    need = month_from(now)
+    covered = parse_date(meta_get(con, "nvd_covered_from"))
+    if covered is None or covered > need:
+        start = min(start, need)
     start = max(start, now - dt.timedelta(days=119))  # API limit: 120-day ranges
     total_seen, idx = 0, 0
     while True:
@@ -374,6 +385,8 @@ def fetch_nvd(con, now, backfill_days):
             break
         time.sleep(NVD_PAUSE)  # stay within NVD's rate limit
     meta_set(con, "nvd_last_end", iso(now))
+    if covered is None or start < covered:
+        meta_set(con, "nvd_covered_from", iso(start))
     record_source(con, "NVD (new CVEs)", "vuln", NVD_URL, now, count=total_seen)
     log("  ✓ NVD new CVEs             %d CVEs published since %s" % (total_seen, iso(start)))
 
@@ -389,7 +402,7 @@ def fetch_missing_cves(con, now, limit=25):
     for r in con.execute("SELECT cves FROM items WHERE published>=?", (since,)):
         mentioned.update(json.loads(r["cves"] or "[]"))
     missing = [c for c in kev_recent if c not in have and CVE_RE.fullmatch(c)]  # exploited CVEs first; skip placeholders like "EMBARGOED"
-    missing += sorted(mentioned - have - set(missing), reverse=True)
+    missing += sorted((c for c in mentioned - have - set(missing) if CVE_RE.fullmatch(c)), reverse=True)
     missing = missing[:limit]
     got = 0
     for cve in missing:
@@ -405,9 +418,9 @@ def fetch_missing_cves(con, now, limit=25):
         log("  ✓ NVD lookups for CVEs in the news: %d/%d" % (got, len(missing)))
 
 
-def fetch_epss(con, now):
+def fetch_epss(con, now, cfg=None):
     since = iso(now - dt.timedelta(days=CVE_DAYS))
-    want = set()
+    want = set(month_vendor_cves(con, cfg or {}, now))
     for r in con.execute("SELECT cve FROM cves WHERE published>=? AND (score>=7 OR score IS NULL)", (since,)):
         want.add(r["cve"])
     for r in con.execute("SELECT cve FROM kev"):
@@ -592,15 +605,23 @@ def build_payload(con, cfg):
     mentioned = set()
     for it in items:
         mentioned.update(it["cves"])
+    month_ids = set(month_vendor_cves(con, cfg, now))
     cves = [{"cve": r["cve"], "pub": r["published"], "status": r["status"], "desc": r["description"],
              "score": r["score"], "sev": r["severity"], "vector": r["vector"], "ver": r["cvss_version"],
              "cwes": json.loads(r["cwes"] or "[]"), "vendor": r["vendor"], "product": r["product"],
              "refs": json.loads(r["refs"] or "[]"), "seen": r["first_seen"]}
             for r in con.execute("SELECT * FROM cves ORDER BY published DESC")
-            if r["published"] >= cve_since or r["cve"] in mentioned or r["cve"] in kev_ids]
-    # Keep the payload lean: drop old/low-severity CVEs unless referenced elsewhere
-    cves = [c for c in cves if c["pub"] >= cve_since and ((c["score"] or 0) >= 7 or c["score"] is None)
-            or c["cve"] in mentioned or c["cve"] in kev_ids]
+            if r["published"] >= cve_since or r["cve"] in mentioned or r["cve"] in kev_ids or r["cve"] in month_ids]
+    # Keep the payload lean: drop old/low-severity CVEs unless referenced elsewhere.
+    # This month's vendor CVEs (any severity) are kept for the "This month" tab; "mo" marks
+    # the ones that only exist for that tab so the other views keep their 7-day scope.
+    def regular(c):
+        return (c["pub"] >= cve_since and ((c["score"] or 0) >= 7 or c["score"] is None)
+                or c["cve"] in mentioned or c["cve"] in kev_ids)
+    cves = [c for c in cves if regular(c) or c["cve"] in month_ids]
+    for c in cves:
+        if not regular(c):
+            c["mo"] = 1
 
     group_stories(items)
     # Feeds marked "bundle" (e.g. MSRC posts one item per CVE) collapse into one entry per day
@@ -619,7 +640,7 @@ def build_payload(con, cfg):
     sources = [dict(r) for r in con.execute("SELECT * FROM sources ORDER BY category, name")]
     return {"generated": iso(now), "lastRun": runs[0] if runs else None,
             "prevRun": runs[1] if len(runs) > 1 else None, "watchlist": cfg.get("watchlist", []),
-            "assets": cfg.get("assets", []), "focus": cfg.get("focus", True), "items": items, "kev": kev, "cves": cves, "epss": epss,
+            "month_from": iso(month_from(now)), "assets": cfg.get("assets", []), "focus": cfg.get("focus", True), "items": items, "kev": kev, "cves": cves, "epss": epss,
             "adp": adp, "poc": poc, "msf": msf, "sources": sources}
 
 
@@ -647,6 +668,16 @@ def asset_matcher(cfg):
         return None
     rx = re.compile("|".join(pats))
     return lambda *texts: bool(rx.search(" | ".join(t for t in texts if t).lower()))
+
+
+def month_vendor_cves(con, cfg, now):
+    """CVEs published this month that match one of the vendors in sources.json."""
+    hit = asset_matcher(cfg)
+    if not hit:
+        return []
+    return [r["cve"] for r in con.execute("SELECT cve, vendor, product, description FROM cves WHERE published>=?",
+                                          (iso(month_from(now)),))
+            if hit(r["vendor"], r["product"], None if r["vendor"] else r["description"])]
 
 
 def focus_stats(con, cfg, now, run_start):
@@ -694,7 +725,7 @@ def run(args):
     if not args.no_nvd:
         steps += [("nvd", lambda: fetch_nvd(con, now, args.backfill_days)),
                   ("nvd-lookups", lambda: fetch_missing_cves(con, now))]
-    steps += [("epss", lambda: fetch_epss(con, now)),
+    steps += [("epss", lambda: fetch_epss(con, now, cfg)),
               ("exploit-refs", lambda: fetch_exploit_refs(con, now)),
               ("ssvc", lambda: fetch_adp(con, now))]
 
