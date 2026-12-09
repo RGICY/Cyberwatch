@@ -1,0 +1,6 @@
+# Generated or machine-local; GitHub Actions rebuilds these
+output/
+data/
+logs/
+__pycache__/
+.DS_Store

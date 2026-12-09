@@ -1,0 +1,79 @@
+name: CyberWatch daily briefing
+
+on:
+  schedule:
+    # 22:00 UTC = 06:00 Taipei (UTC+8). GitHub often starts scheduled runs 5–30 min late,
+    # so this aims to have the briefing ready before 07:00.
+    - cron: "0 22 * * *"
+  workflow_dispatch: # "Run workflow" button on the Actions tab
+
+permissions:
+  contents: write   # monthly keep-alive commit
+  pages: write      # publish to GitHub Pages
+  id-token: write   # required by deploy-pages
+
+concurrency:
+  group: cyberwatch
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The SQLite database (history, NEW badges, SSVC cache) lives in the Actions cache,
+      # not in git, so the repo doesn't grow by megabytes every day.
+      - name: Restore database
+        uses: actions/cache/restore@v6
+        with:
+          path: data/cyberwatch.db
+          key: cyberwatch-db-${{ github.run_id }}
+          restore-keys: cyberwatch-db-
+
+      - name: Fetch sources and build dashboard
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: python cyberwatch.py
+
+      - name: Save database
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: data/cyberwatch.db
+          key: cyberwatch-db-${{ github.run_id }}
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: output
+
+      # GitHub pauses scheduled workflows in public repos after 60 days without a commit.
+      - name: Monthly keep-alive commit
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%d)" = "01" ]; then
+            date -u +"Last keep-alive: %Y-%m-%d" > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive
+            git commit -m "chore: monthly keep-alive"
+            git push
+          fi
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
